@@ -32,6 +32,7 @@ class GetScript(unittest.TestCase):
         self.command(self.tools / 'curl', '#!/bin/sh\n'
             'printf \'%s\\n\' "$*" >> "$CURL_LOG"\n'
             'case " $* " in\n'
+            '  *raw.githubusercontent.com*) cat "$GET_SCRIPT" ;;\n'
             '  *" -w "*) printf \'%s\' "https://github.com/opensetlabs/openset-llm/releases/tag/${LATEST:-v9.8.7}" ;;\n'
             '  *) [ -f "$SOURCE" ] || exit 22; cat "$SOURCE" ;;\n'
             'esac\n')
@@ -40,6 +41,7 @@ class GetScript(unittest.TestCase):
         self.source = self.work / 'source.tar.gz'
         self.env = {'HOME': str(self.work), 'PATH': str(self.tools), 'OPENSET_LLM_APP': str(self.app),
                     'OPENSET_LLM_BIN_DIR': str(self.bindir), 'SOURCE': str(self.source),
+                    'GET_SCRIPT': str(ROOT / 'get.sh'),
                     'CURL_LOG': str(self.work / 'curl.log'), 'INSTALL_LOG': str(self.work / 'install.log')}
 
     def command(self, path, content):
@@ -115,6 +117,39 @@ class GetScript(unittest.TestCase):
         self.release(marker='newer')
         self.assertEqual(self.get().returncode, 0)
         self.assertEqual(self.launcher().stdout.strip(), 'start newer')
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
+
+    def test_launcher_updates_its_custom_installation_without_installer_environment(self):
+        self.app = self.work / 'custom share/openset-llm'
+        self.bindir = self.work / 'custom bin'
+        self.env.update(OPENSET_LLM_APP=str(self.app), OPENSET_LLM_BIN_DIR=str(self.bindir))
+        self.release(marker='old')
+        self.assertEqual(self.get().returncode, 0)
+        self.release(marker='newer')
+        env = {key: value for key, value in self.env.items()
+               if key not in ('OPENSET_LLM_APP', 'OPENSET_LLM_BIN_DIR')}
+        launcher = self.bindir / 'openset-llm'
+        result = subprocess.run([str(launcher), 'update'], env=env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.launcher().stdout.strip(), 'start newer')
+        self.assertFalse((self.work / '.local/share/openset-llm').exists())
+        self.assertFalse((self.work / '.local/bin/openset-llm').exists())
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
+
+    def test_failed_launcher_update_keeps_its_custom_installation(self):
+        self.release(marker='old')
+        self.assertEqual(self.get().returncode, 0)
+        self.release(install_rc=7, marker='broken')
+        env = {key: value for key, value in self.env.items()
+               if key not in ('OPENSET_LLM_APP', 'OPENSET_LLM_BIN_DIR')}
+        launcher = self.bindir / 'openset-llm'
+        result = subprocess.run([str(launcher), 'update'], env=env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.launcher().stdout.strip(), 'start old')
+        self.assertFalse((self.work / '.local/share').exists())
+        self.assertFalse((self.work / '.local/bin').exists())
         self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
 
     def test_release_without_a_prebuilt_engine_is_refused(self):

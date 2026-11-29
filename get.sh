@@ -70,12 +70,13 @@ main() {
 #!/bin/sh
 # openset-llm: installed by get.sh. The scripts are in $app.
 APP='$app'
+BIN_DIR='$bindir'
 case \${1:-start} in
   start)   [ \$# -gt 0 ] && shift; exec "\$APP/start" "\$@" ;;
   serve)   shift; exec "\$APP/serve" "\$@" ;;
   check)   exec "\$APP/install.sh" --check ;;
   version) cat "\$APP/.version" ;;
-  update)  curl -fsSL https://raw.githubusercontent.com/opensetlabs/openset-llm/main/get.sh | bash ;;
+  update)  curl -fsSL https://raw.githubusercontent.com/opensetlabs/openset-llm/main/get.sh | OPENSET_LLM_APP="\$APP" OPENSET_LLM_BIN_DIR="\$BIN_DIR" bash ;;
   help|-h|--help)
     echo "openset-llm [start] [serve options]   start the server and open the chat page"
     echo "openset-llm serve [options]           the server only (openset-llm serve --help lists the options)"
