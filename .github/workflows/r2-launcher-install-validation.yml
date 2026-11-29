@@ -1,0 +1,66 @@
+name: Verify launcher update installation
+on:
+  push:
+    branches: [validation/r2-openset-launcher-install-20261129]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clean-install-and-request:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      OPENSET_LLM_HOME: ${{ runner.temp }}/openset-model
+      OPENSET_EVIDENCE: ${{ runner.temp }}/openset-install-evidence
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 0e7aa05831eca165e2f0a228cef5b338b655203c
+          persist-credentials: false
+      - name: Record exact source and runner resources
+        run: |
+          mkdir -p "$OPENSET_EVIDENCE"
+          {
+            git rev-parse HEAD
+            git rev-parse HEAD^{tree}
+            uname -a
+            lscpu
+            free -h
+            df -h "$RUNNER_TEMP"
+            ./install.sh --check
+          } 2>&1 | tee "$OPENSET_EVIDENCE/machine.log"
+          test "$(git rev-parse HEAD)" = 0e7aa05831eca165e2f0a228cef5b338b655203c
+          test "$(git rev-parse HEAD^{tree})" = 596fcfc7005cbb3731a94ef3827575decc438069
+          test ! -e "$OPENSET_LLM_HOME"
+      - name: Run repository syntax and unit gates
+        run: |
+          for f in install.sh get.sh serve start scripts/package.sh scripts/verify-dispatch.sh scripts/cross-aarch64.sh scripts/smoke-test.sh patches/apply.sh docker/entrypoint.sh bench/box.sh bench/jobs.sh bench/quick.sh; do bash -n "$f"; done
+          python3 -m py_compile scripts/graft_mtp.py bench/*.py
+          python3 -m pip install -q --break-system-packages gguf numpy
+          python3 -m unittest discover -s tests -p 'test_*.py' 2>&1 | tee "$OPENSET_EVIDENCE/root-tests.log"
+          (cd bench && python3 -m unittest discover -s . -p 'test_*.py') 2>&1 | tee "$OPENSET_EVIDENCE/bench-tests.log"
+      - name: Install the unmodified engine and official model
+        run: ./install.sh 2>&1 | tee "$OPENSET_EVIDENCE/install.log"
+      - name: Serve and execute the README request
+        run: |
+          ./serve > "$OPENSET_EVIDENCE/serve.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 180); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8080/health > "$OPENSET_EVIDENCE/health.json"; then ready=1; break; fi
+            kill -0 "$server_pid" || { tail -80 "$OPENSET_EVIDENCE/serve.log"; exit 1; }
+            sleep 2
+          done
+          test "$ready" = 1 || { tail -80 "$OPENSET_EVIDENCE/serve.log"; exit 1; }
+          curl -f --max-time 300 http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Write a haiku about cache misses."}]}' > "$OPENSET_EVIDENCE/readme-request.json"
+          python3 -c 'import json, os; from pathlib import Path; r=json.loads((Path(os.environ["OPENSET_EVIDENCE"])/"readme-request.json").read_text()); assert r["choices"][0]["message"]["content"].strip(), r; print(r["choices"][0]["message"]["content"])'
+          bash scripts/smoke-test.sh 2>&1 | tee "$OPENSET_EVIDENCE/smoke.log"
+      - name: Preserve actual installation and response evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: openset-launcher-install-evidence
+          path: ${{ runner.temp }}/openset-install-evidence
+          retention-days: 14
