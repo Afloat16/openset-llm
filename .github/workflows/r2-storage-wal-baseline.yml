@@ -1,0 +1,65 @@
+name: Verify storage repair baseline
+on:
+  push:
+    branches: [validation/r2-billion-wal-baseline-20261129]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ranxianglei/billion-context
+          ref: 5bb3eb2cd9ab874b2e2a9b8d9fa148d738aa004e
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify baseline identity
+        run: |
+          test "$(git -C baseline rev-parse HEAD)" = 5bb3eb2cd9ab874b2e2a9b8d9fa148d738aa004e
+          test "$(git -C baseline rev-parse HEAD^{tree})" = 5b7586c6b6934556b69f297896d0c06c804db482
+          node -p 'process.version'
+          node -p 'require("./baseline/package.json").version'
+      - name: Install baseline dependencies using the official CI command
+        working-directory: baseline
+        run: npm install --ignore-scripts --no-fund --no-audit
+      - name: Baseline typecheck
+        working-directory: baseline
+        run: npm run typecheck
+      - name: Baseline build
+        working-directory: baseline
+        run: npm run build
+      - name: Existing native storage repair tests
+        working-directory: baseline
+        run: node --import ./tests/preload-test-env.mjs --import tsx --test tests/storage-backup-repair.test.ts
+      - name: Reproduce committed WAL row loss without changing production code
+        working-directory: baseline
+        run: |
+          mkdir -p validation "$RUNNER_TEMP/billion-wal-evidence"
+          cp ../validation/r2_wal_repro.ts validation/r2_wal_repro.ts
+          set +e
+          node --import ./tests/preload-test-env.mjs --import tsx validation/r2_wal_repro.ts > "$RUNNER_TEMP/billion-wal-evidence/repro.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/billion-wal-evidence/repro.log"
+          test "$status" = 1
+          grep -q 'repair must preserve every committed row it verified' "$RUNNER_TEMP/billion-wal-evidence/repro.log"
+          git diff --exit-code -- src/storage-backup-repair.ts
+      - name: Preserve baseline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: billion-wal-baseline-evidence
+          path: ${{ runner.temp }}/billion-wal-evidence
+          retention-days: 14
