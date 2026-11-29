@@ -5,13 +5,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
   clean-install-and-request:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      OPENSET_LLM_HOME: ${{ runner.temp }}/openset-model
-      OPENSET_EVIDENCE: ${{ runner.temp }}/openset-install-evidence
     steps:
       - uses: actions/checkout@v7
         with:
@@ -19,6 +19,9 @@ jobs:
           persist-credentials: false
       - name: Record exact source and runner resources
         run: |
+          export OPENSET_LLM_HOME="$RUNNER_TEMP/openset-model"
+          export OPENSET_EVIDENCE="$RUNNER_TEMP/openset-install-evidence"
+          printf '%s\n' "OPENSET_LLM_HOME=$OPENSET_LLM_HOME" "OPENSET_EVIDENCE=$OPENSET_EVIDENCE" >> "$GITHUB_ENV"
           mkdir -p "$OPENSET_EVIDENCE"
           {
             git rev-parse HEAD
