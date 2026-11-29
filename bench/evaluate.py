@@ -69,10 +69,11 @@ def before_main(code: str) -> str:
 def program(p: dict, text: str, clean: bool) -> str:
     code = extract(text, p["entry_point"])
     code = before_main(code)
-    if clean:
-        code = sanitize(code)
+    # An indented completion needs its function header before ast.parse().
     if p["entry_point"] and not re.search(rf"^\s*def {re.escape(p['entry_point'])}\s*\(", code, re.M):
         code = p["src_prompt"] + code
+    if clean:
+        code = sanitize(code)
     return code + "\n\n" + p["test"]
 
 
