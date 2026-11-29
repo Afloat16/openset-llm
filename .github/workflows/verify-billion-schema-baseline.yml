@@ -1,0 +1,49 @@
+name: Diagnose untouched Billion schema baseline
+on:
+  push:
+    branches: [validation/r2-billion-schema-baseline-20261129]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  baseline-schema:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ranxianglei/billion-context
+          ref: 5bb3eb2cd9ab874b2e2a9b8d9fa148d738aa004e
+          persist-credentials: false
+      - name: Verify untouched source identity
+        run: |
+          test "$(git rev-parse HEAD)" = 5bb3eb2cd9ab874b2e2a9b8d9fa148d738aa004e
+          test "$(git rev-parse HEAD^{tree})" = 5b7586c6b6934556b69f297896d0c06c804db482
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run pretest
+      - name: Run the unchanged existing schema suite with the CI loader chain
+        env:
+          ACP_TEST_CLAUDE_NATIVE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/billion-baseline-evidence"
+          node --import ./tests/preload-storage-baseline.mjs --import ./tests/preload-test-env.mjs --import ./tests/preload-zone-slot.mjs --import tsx --test --test-reporter=tap tests/eg-sweep-egress-identity.test.ts | tee "$RUNNER_TEMP/billion-baseline-evidence/schema-suite.log"
+      - name: Confirm source and tests stayed unchanged
+        if: always()
+        run: git diff --exit-code -- src tests
+      - name: Preserve baseline diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: billion-schema-baseline-${{ runner.os }}
+          path: ${{ runner.temp }}/billion-baseline-evidence
+          retention-days: 14
