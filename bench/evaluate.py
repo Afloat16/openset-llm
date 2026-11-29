@@ -9,15 +9,18 @@ asserts/prints do not count); `pass_raw` = the code exactly as written (its own 
     python3 evaluate.py problems.jsonl <results dir> > <results dir>/graded.jsonl
 """
 import ast
+import codecs
 import io
 import json
 import os
 import re
 import resource
+import selectors
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
 
 # A closing fence occupies its own line and is at least as long as the opener.
@@ -81,6 +84,49 @@ def limits():
     os.setsid()
 
 
+def stderr_chunks(proc, deadline):
+    # Read only available bytes so a silent process cannot defeat the deadline.
+    decoder = codecs.getincrementaldecoder(proc.stderr.encoding)(errors="replace")
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stderr, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, 10)
+            if not selector.select(remaining):
+                continue
+            chunk = os.read(proc.stderr.fileno(), 8192)
+            yield decoder.decode(chunk, final=not chunk)
+            if not chunk:
+                return
+
+
+def last_error_line(chunks) -> str:
+    # Match stderr.strip().splitlines()[-1][:200] without retaining an unbounded
+    # line. Keep its prefix and track the final non-whitespace position separately.
+    endings = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    prefix = last = ""
+    length = content_end = 0
+    started = False
+    for chunk in chunks:
+        for part in chunk.splitlines(keepends=True):
+            text = part.rstrip(endings)
+            if not started:
+                text = text.lstrip()
+                started = bool(text)
+            prefix += text[:200 - len(prefix)]
+            stripped = text.rstrip()
+            if stripped:
+                content_end = length + len(stripped)
+            length += len(text)
+            if part[-1] in endings:
+                if content_end:
+                    last = prefix[:content_end]
+                prefix = ""
+                length = content_end = 0
+    return prefix[:content_end] if content_end else last
+
+
 def run(src: str) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "prog.py")
@@ -91,18 +137,14 @@ def run(src: str) -> tuple[bool, str]:
                               preexec_fn=limits, stdin=subprocess.DEVNULL, text=True, errors="replace") as proc:
             try:
                 try:
-                    _, stderr = proc.communicate(timeout=10)
+                    deadline = time.monotonic() + 10
+                    err = last_error_line(stderr_chunks(proc, deadline))
+                    proc.wait(timeout=max(0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.communicate()
                     return False, "timeout"
                 if proc.returncode == 0:
                     return True, ""
-                err = (stderr.strip().splitlines() or ["rc %d" % proc.returncode])[-1]
-                return False, err[:200]
+                return False, err or "rc %d" % proc.returncode
             finally:
                 # limits() creates a session; children belong to this evaluation too.
                 try:

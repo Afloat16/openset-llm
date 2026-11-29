@@ -9,6 +9,9 @@ from evaluate import run
 
 
 class EvaluationProcessTest(unittest.TestCase):
+    def test_timeout_after_stderr_is_closed(self):
+        self.assertEqual(run("import os, time\nos.close(2)\ntime.sleep(60)"), (False, "timeout"))
+
     def test_timeout_stops_child_processes(self):
         with tempfile.TemporaryDirectory() as directory:
             pidfile = Path(directory) / "child.pid"
