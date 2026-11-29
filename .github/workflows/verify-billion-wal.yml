@@ -1,0 +1,219 @@
+name: Verify committed WAL repair
+on:
+  push:
+    branches: [validation/r2-billion-wal-final-20261129]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  native-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ranxianglei/billion-context
+          ref: 5bb3eb2cd9ab874b2e2a9b8d9fa148d738aa004e
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Afloat16/billion-context
+          ref: 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify baseline and candidate identities
+        run: |
+          test "$(git -C baseline rev-parse HEAD)" = 5bb3eb2cd9ab874b2e2a9b8d9fa148d738aa004e
+          test "$(git -C baseline rev-parse HEAD^{tree})" = 5b7586c6b6934556b69f297896d0c06c804db482
+          test "$(git -C candidate rev-parse HEAD)" = 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          test "$(git -C candidate rev-parse HEAD^{tree})" = 65bb21cbd4df215fd9ee2cc5b71cfab56530a337
+          mkdir -p "$RUNNER_TEMP/billion-wal-evidence"
+      - name: Install and build unchanged baseline
+        working-directory: baseline
+        run: |
+          npm install --ignore-scripts --no-fund --no-audit
+          npm run build
+      - name: New regression tests fail on unchanged baseline production code
+        working-directory: baseline
+        run: |
+          cp ../candidate/tests/storage-backup-repair.test.ts tests/storage-backup-repair.test.ts
+          set +e
+          node --import ./tests/preload-test-env.mjs --import tsx --test --test-reporter=tap tests/storage-backup-repair.test.ts > "$RUNNER_TEMP/billion-wal-evidence/baseline-tests.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/billion-wal-evidence/baseline-tests.log"
+          test "$status" = 1
+          grep -q '^# pass 11$' "$RUNNER_TEMP/billion-wal-evidence/baseline-tests.log"
+          grep -q '^# fail 2$' "$RUNNER_TEMP/billion-wal-evidence/baseline-tests.log"
+          grep -q '^not ok .*restores the committed WAL snapshot' "$RUNNER_TEMP/billion-wal-evidence/baseline-tests.log"
+          grep -q '^not ok .*restores a sessions table created entirely in the WAL' "$RUNNER_TEMP/billion-wal-evidence/baseline-tests.log"
+          git diff --exit-code -- src
+      - name: Reproduce the original data loss through the built CLI
+        working-directory: baseline
+        run: node --import ./tests/preload-test-env.mjs ../validation/r2_wal_cli.mjs . 1 | tee "$RUNNER_TEMP/billion-wal-evidence/baseline-cli.log"
+      - name: Install and build exact candidate
+        working-directory: candidate
+        run: |
+          npm install --ignore-scripts --no-fund --no-audit
+          npm run build
+      - name: Native Node regression suite
+        working-directory: candidate
+        run: node --import ./tests/preload-test-env.mjs --import tsx --test --test-reporter=tap tests/storage-backup-repair.test.ts | tee "$RUNNER_TEMP/billion-wal-evidence/candidate-tests.log"
+      - name: Verify committed data through the built CLI
+        working-directory: candidate
+        run: node --import ./tests/preload-test-env.mjs ../validation/r2_wal_cli.mjs . 2 | tee "$RUNNER_TEMP/billion-wal-evidence/candidate-cli.log"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Native Bun SQLite regression suite
+        working-directory: candidate
+        run: bun test --preload ./tests/preload-test-env.mjs tests/storage-backup-repair.test.ts | tee "$RUNNER_TEMP/billion-wal-evidence/candidate-bun.log"
+      - name: Preserve focused evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: billion-wal-native-evidence
+          path: ${{ runner.temp }}/billion-wal-evidence
+          retention-days: 14
+  source-guards:
+    needs: native-regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Afloat16/billion-context
+          ref: 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          persist-credentials: false
+      - name: Verify exact contribution identity
+        run: |
+          test "$(git rev-parse HEAD)" = 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          test "$(git rev-parse HEAD^{tree})" = 65bb21cbd4df215fd9ee2cc5b71cfab56530a337
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tools/gen-config-docs.mjs generate
+      - run: git diff --exit-code -- docs/configuration.md docs/configuration.zh-CN.md docs/configuration.ja.md website/main.js website/docs/index.html
+      - run: node tools/gen-config-docs.mjs check-coverage
+      - run: node tools/check-architecture-docs.mjs
+      - run: node scripts/config-surface-guard.mjs
+      - run: node scripts/lifecycle-ledger-guard.mjs
+      - run: node scripts/check-unused-exports.mjs
+      - run: node scripts/check-test-import-graph.mjs
+      - run: npm install --package-lock-only --ignore-scripts --no-fund --no-audit
+      - run: git diff --exit-code -- package-lock.json
+      - run: npm --prefix kernel install --package-lock-only --ignore-scripts --no-fund --no-audit
+      - run: git diff --exit-code -- kernel/package-lock.json
+  core-tests:
+    needs: native-regression
+    name: Core tests (${{ matrix.os }}, Node ${{ matrix.node }}, ${{ matrix.shard }}/${{ matrix.total }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, node: 22, shard: 1, total: 3}
+          - {os: ubuntu-latest, node: 22, shard: 2, total: 3}
+          - {os: ubuntu-latest, node: 22, shard: 3, total: 3}
+          - {os: ubuntu-latest, node: 24, shard: 1, total: 3}
+          - {os: ubuntu-latest, node: 24, shard: 2, total: 3}
+          - {os: ubuntu-latest, node: 24, shard: 3, total: 3}
+          - {os: windows-latest, node: 22, shard: 1, total: 5}
+          - {os: windows-latest, node: 22, shard: 2, total: 5}
+          - {os: windows-latest, node: 22, shard: 3, total: 5}
+          - {os: windows-latest, node: 22, shard: 4, total: 5}
+          - {os: windows-latest, node: 22, shard: 5, total: 5}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Afloat16/billion-context
+          ref: 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          persist-credentials: false
+      - name: Verify exact contribution identity
+        run: |
+          test "$(git rev-parse HEAD)" = 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          test "$(git rev-parse HEAD^{tree})" = 65bb21cbd4df215fd9ee2cc5b71cfab56530a337
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: node scripts/run-ci-tests.mjs
+        env:
+          ACP_TEST_CLAUDE_NATIVE: "1"
+          CI_TEST_SHARD: "${{ matrix.shard }}/${{ matrix.total }}"
+  static-gates:
+    needs: native-regression
+    name: Static gates (${{ matrix.os }}, Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, node: 24}
+          - {os: windows-latest, node: 22}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Afloat16/billion-context
+          ref: 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          persist-credentials: false
+      - name: Verify exact contribution identity
+        run: |
+          test "$(git rev-parse HEAD)" = 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          test "$(git rev-parse HEAD^{tree})" = 65bb21cbd4df215fd9ee2cc5b71cfab56530a337
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run typecheck
+      - run: npm --prefix kernel test
+      - run: npm --prefix pi-subagents test
+      - run: npm run build
+      - run: node scripts/check-dist-thin-install.mjs
+  mysql-contract:
+    needs: native-regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: bili-test-root
+          MYSQL_DATABASE: bili
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -uroot -pbili-test-root"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Afloat16/billion-context
+          ref: 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          persist-credentials: false
+      - name: Verify exact contribution identity
+        run: |
+          test "$(git rev-parse HEAD)" = 6488099c37a32c9bcc0e06bc05675a0cedd3a0c4
+          test "$(git rev-parse HEAD^{tree})" = 65bb21cbd4df215fd9ee2cc5b71cfab56530a337
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm --prefix kernel run build
+      - run: node --import tsx --test --test-concurrency=1 tests/storage-backend-contract.test.ts tests/storage-backend-knob.test.ts tests/issue4666-migration-dedup.test.ts
+        env:
+          BILI_MYSQL_TEST_DSN: mysql://root:bili-test-root@127.0.0.1:3306/bili
