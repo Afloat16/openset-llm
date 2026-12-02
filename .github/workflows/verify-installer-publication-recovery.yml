@@ -1,0 +1,103 @@
+name: Verify installer publication recovery
+'on':
+  push:
+    branches: [validation/installer-publication-recovery-20261202]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  clean-install-and-request:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Afloat16/openset-llm
+          ref: f210d5c77cf11b04bcb20a556c8fc43365794d6f
+          persist-credentials: false
+      - name: Record exact source and clean runner resources
+        run: |
+          export OPENSET_LLM_HOME="$RUNNER_TEMP/openset-publication-model"
+          export OPENSET_EVIDENCE="$RUNNER_TEMP/openset-publication-evidence"
+          printf '%s\n' "OPENSET_LLM_HOME=$OPENSET_LLM_HOME" "OPENSET_EVIDENCE=$OPENSET_EVIDENCE" >> "$GITHUB_ENV"
+          mkdir -p "$OPENSET_EVIDENCE"
+          test "$(git rev-parse HEAD)" = f210d5c77cf11b04bcb20a556c8fc43365794d6f
+          test "$(git rev-parse HEAD^{tree})" = 07ca27c673e1b17368379f4ff251e49a03f27c0c
+          git diff --exit-code
+          git diff --cached --exit-code
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test ! -e "$OPENSET_LLM_HOME"
+          {
+            git rev-parse HEAD
+            git rev-parse HEAD^{tree}
+            uname -a
+            lscpu
+            free -h
+            df -h "$RUNNER_TEMP"
+            ./install.sh --check
+          } 2>&1 | tee "$OPENSET_EVIDENCE/machine.log"
+      - name: Prepare the documented unit-test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/openset-publication-venv"
+          "$RUNNER_TEMP/openset-publication-venv/bin/python" -m pip install gguf numpy
+          printf '%s\n' "$RUNNER_TEMP/openset-publication-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/openset-publication-venv/bin/python" -m pip freeze > "$OPENSET_EVIDENCE/python-packages.txt"
+      - name: Run repository syntax and complete unit gates
+        run: |
+          for f in install.sh get.sh serve start scripts/package.sh scripts/verify-dispatch.sh scripts/cross-aarch64.sh scripts/smoke-test.sh patches/apply.sh docker/entrypoint.sh bench/box.sh bench/jobs.sh bench/quick.sh; do bash -n "$f"; done
+          python3 -m py_compile scripts/graft_mtp.py bench/*.py
+          python3 -m unittest discover -s tests -p test_get_script.py -v 2>&1 | tee "$OPENSET_EVIDENCE/installer-tests.log"
+          python3 -m unittest discover -s tests -p 'test_*.py' 2>&1 | tee "$OPENSET_EVIDENCE/root-tests.log"
+          (cd bench && python3 -m unittest discover -s . -p 'test_*.py') 2>&1 | tee "$OPENSET_EVIDENCE/bench-tests.log"
+          git diff --exit-code
+          git diff --cached --exit-code
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Verify README file links using the repository CI gate
+        run: |
+          fail=0
+          for f in $(grep -o -E '\]\(([A-Za-z0-9_./-]+)\)|(src|srcset)="[A-Za-z0-9_./-]+"' README.md | sed -E 's/^\]\(//; s/\)$//; s/^(src|srcset)="//; s/"$//' | sort -u); do
+            [ -e "$f" ] || { echo "README links to a missing file: $f"; fail=1; }
+          done
+          exit $fail
+      - name: Install the unmodified engine and official production model
+        run: |
+          test ! -e "$OPENSET_LLM_HOME"
+          ./install.sh 2>&1 | tee "$OPENSET_EVIDENCE/install.log"
+          git diff --exit-code
+          git diff --cached --exit-code
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Serve the production model and execute the README request
+        run: |
+          ./serve > "$OPENSET_EVIDENCE/serve.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 180); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8080/health > "$OPENSET_EVIDENCE/health.json"; then ready=1; break; fi
+            kill -0 "$server_pid" || { tail -80 "$OPENSET_EVIDENCE/serve.log"; exit 1; }
+            sleep 2
+          done
+          test "$ready" = 1 || { tail -80 "$OPENSET_EVIDENCE/serve.log"; exit 1; }
+          curl -f --max-time 300 http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Write a haiku about cache misses."}]}' > "$OPENSET_EVIDENCE/readme-request.json"
+          python3 -c 'import json, os; from pathlib import Path; r=json.loads((Path(os.environ["OPENSET_EVIDENCE"])/"readme-request.json").read_text()); assert r["choices"][0]["message"]["content"].strip(), r; print(r["choices"][0]["message"]["content"])'
+          bash scripts/smoke-test.sh 2>&1 | tee "$OPENSET_EVIDENCE/smoke.log"
+          ./serve --help > "$OPENSET_EVIDENCE/serve-help.txt"
+      - name: Verify source and tracked files remained unchanged
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = f210d5c77cf11b04bcb20a556c8fc43365794d6f
+          test "$(git rev-parse HEAD^{tree})" = 07ca27c673e1b17368379f4ff251e49a03f27c0c
+          git diff --exit-code
+          git diff --cached --exit-code
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git status --porcelain --untracked-files=no
+      - name: Preserve actual installation and response evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: openset-installer-publication-evidence
+          path: ${{ runner.temp }}/openset-publication-evidence
+          retention-days: 14
