@@ -111,6 +111,87 @@ class GetScript(unittest.TestCase):
         self.assertEqual(self.launcher().stdout.strip(), 'start old')
         self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
 
+    def test_failed_script_publication_restores_the_previous_version(self):
+        self.release(marker='old')
+        self.assertEqual(self.get().returncode, 0)
+        before = (self.bindir / 'openset-llm').read_bytes()
+        self.release(marker='new')
+        real_mv = shutil.which('mv')
+        (self.tools / 'mv').unlink()
+        self.command(self.tools / 'mv', '#!/bin/sh\n'
+            'case "$1" in\n'
+            '  "$OPENSET_LLM_APP".*.previous) ;;\n'
+            '  "$OPENSET_LLM_APP".*) exit 37 ;;\n'
+            'esac\n'
+            f'exec "{real_mv}" "$@"\n')
+        result = self.get()
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(self.launcher().stdout.strip(), 'start old')
+        self.assertEqual((self.bindir / 'openset-llm').read_bytes(), before)
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
+
+    def test_interruption_between_script_renames_restores_the_previous_version(self):
+        self.release(marker='old')
+        self.assertEqual(self.get().returncode, 0)
+        self.release(marker='new')
+        real_mv = shutil.which('mv')
+        (self.tools / 'mv').unlink()
+        self.command(self.tools / 'mv', '#!/bin/sh\n'
+            f'"{real_mv}" "$@" || exit $?\n'
+            'if [ "$1" = "$OPENSET_LLM_APP" ]; then kill -TERM "$PPID"; fi\n')
+        result = self.get()
+        self.assertIn(result.returncode, (-15, 143), result.stderr)
+        self.assertEqual(self.launcher().stdout.strip(), 'start old')
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
+
+    def test_failed_launcher_write_preserves_the_previous_command(self):
+        self.release(marker='old')
+        self.assertEqual(self.get().returncode, 0)
+        before = (self.bindir / 'openset-llm').read_bytes()
+        self.release(marker='new')
+        real_cat = shutil.which('cat')
+        (self.tools / 'cat').unlink()
+        self.command(self.tools / 'cat', '#!/bin/sh\n'
+            'if [ "$#" = 0 ]; then printf partial; exit 44; fi\n'
+            f'exec "{real_cat}" "$@"\n')
+        result = self.get()
+        self.assertEqual(result.returncode, 44, result.stderr)
+        self.assertEqual((self.bindir / 'openset-llm').read_bytes(), before)
+        self.assertEqual(self.launcher().stdout.strip(), 'start old')
+
+    def test_quoted_installation_paths_remain_literal(self):
+        self.app = self.work / "O'Brien share/openset-llm"
+        self.bindir = self.work / "O'Brien bin"
+        self.env.update(OPENSET_LLM_APP=str(self.app), OPENSET_LLM_BIN_DIR=str(self.bindir))
+        self.release(marker='old')
+        result = self.get()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.launcher('serve', '--port', '9000')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'serve old --port 9000')
+        self.release(install_rc=7, marker='broken')
+        result = self.get()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.launcher().stdout.strip(), 'start old')
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
+
+    def test_failed_command_publication_restores_the_previous_scripts(self):
+        self.release(marker='old')
+        self.assertEqual(self.get().returncode, 0)
+        before = (self.bindir / 'openset-llm').read_bytes()
+        self.release(marker='new')
+        real_mv = shutil.which('mv')
+        (self.tools / 'mv').unlink()
+        self.command(self.tools / 'mv', '#!/bin/sh\n'
+            'if [ "$2" = "$OPENSET_LLM_BIN_DIR/openset-llm" ]; then exit 47; fi\n'
+            f'exec "{real_mv}" "$@"\n')
+        result = self.get()
+        self.assertEqual(result.returncode, 47, result.stderr)
+        self.assertEqual((self.bindir / 'openset-llm').read_bytes(), before)
+        self.assertEqual(self.launcher().stdout.strip(), 'start old')
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ['openset-llm'])
+        self.assertEqual([p.name for p in self.bindir.iterdir()], ['openset-llm'])
+
     def test_update_replaces_the_previous_version(self):
         self.release(marker='old')
         self.assertEqual(self.get().returncode, 0)

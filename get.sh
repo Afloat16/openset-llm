@@ -44,9 +44,31 @@ main() {
 
   say "Installing openset-llm $version into $app"
   mkdir -p "$(dirname "$app")" "$bindir"
-  local stage; stage=$(mktemp -d "$app.XXXXXX")
-  # shellcheck disable=SC2064
-  trap "rm -rf '$stage'" EXIT
+  local stage previous launcher_stage cleanup_command
+  stage=$(mktemp -d "$app.XXXXXX")
+  previous=$stage.previous
+  launcher_stage=$(mktemp "$bindir/.openset-llm.XXXXXX") || { rm -rf "$stage"; exit 1; }
+  cleanup_update() {
+    local status=$1 app=$2 stage=$3 previous=$4 launcher_stage=$5
+    trap - EXIT
+    trap '' INT TERM
+    if [ -e "$launcher_stage" ] && { [ -e "$previous" ] || [ -L "$previous" ]; }; then
+      if [ -e "$app" ] || [ -L "$app" ]; then
+        mv "$app" "$stage" || { echo "could not move the replacement scripts; previous scripts remain in $previous" >&2; status=1; }
+      fi
+      if [ ! -e "$app" ] && [ ! -L "$app" ]; then
+        mv "$previous" "$app" || { echo "could not restore the previous scripts; they remain in $previous" >&2; status=1; }
+      fi
+    fi
+    rm -rf "$stage" || status=1
+    [ -z "$launcher_stage" ] || rm -f "$launcher_stage" || status=1
+    exit "$status"
+  }
+  # EXIT can run after main's locals have unwound under errexit.
+  printf -v cleanup_command 'cleanup_update "$?" %q %q %q %q' "$app" "$stage" "$previous" "$launcher_stage"
+  trap "$cleanup_command" EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   curl -fSL --retry 3 "${OPENSET_LLM_SOURCE_URL:-$repo/archive/refs/tags/$version.tar.gz}" | tar -xz -C "$stage" --strip-components=1 \
     || die "could not download the sources of $version"
   [ -f "$stage/install.sh" ] && [ -f "$stage/serve" ] && [ -f "$stage/start" ] || die "the download of $version is incomplete"
@@ -59,18 +81,12 @@ main() {
     | sed -e '/^Start it:/d' -e '/^Then chat:/d' \
     || die "the install did not finish (see the message above); nothing was changed in $app"
 
-  # only now replace the previous scripts
-  rm -rf "$app.previous"
-  if [ -e "$app" ]; then mv "$app" "$app.previous"; fi
-  mv "$stage" "$app"
-  rm -rf "$app.previous"
-  trap - EXIT
-
-  cat > "$bindir/openset-llm" <<EOF
+  # Finish the command before moving either working entry point.
+  cat > "$launcher_stage" <<EOF
 #!/bin/sh
-# openset-llm: installed by get.sh. The scripts are in $app.
-APP='$app'
-BIN_DIR='$bindir'
+# openset-llm: installed by get.sh.
+APP='${app//\'/\'\\\'\'}'
+BIN_DIR='${bindir//\'/\'\\\'\'}'
 case \${1:-start} in
   start)   [ \$# -gt 0 ] && shift; exec "\$APP/start" "\$@" ;;
   serve)   shift; exec "\$APP/serve" "\$@" ;;
@@ -84,7 +100,12 @@ case \${1:-start} in
   *)       exec "\$APP/start" "\$@" ;;
 esac
 EOF
-  chmod +x "$bindir/openset-llm"
+  chmod 755 "$launcher_stage"
+  if [ -e "$app" ] || [ -L "$app" ]; then mv "$app" "$previous"; fi
+  mv "$stage" "$app"
+  mv "$launcher_stage" "$bindir/openset-llm"
+  trap - EXIT INT TERM
+  rm -rf "$previous"
 
   say "Done: openset-llm $version"
   case ":$PATH:" in
