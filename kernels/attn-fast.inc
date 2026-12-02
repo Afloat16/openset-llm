@@ -102,22 +102,20 @@ static attnf_ws * attnf_ws_get(void) {
 static const int8_t attnf_zero_row[ATTNF_DMAX] = {0};
 
 static int attnf_q16(void) {   // GGML_ATTN_Q16 (int8 KV): 1 = query as two int8 planes (~15-bit), 0 = one plane
-    static int v = -1;
-    if (v < 0) { const char * e = getenv("GGML_ATTN_Q16"); v = e ? atoi(e) : 1; }
+    static const int v = [] { const char * e = getenv("GGML_ATTN_Q16"); return e ? atoi(e) : 1; }();
     return v;
 }
 
 static int attnf_pf(void) {   // GGML_ATTN_PF=0: no software prefetch of the next K/V tile
-    static int pf = -1;
-    if (pf < 0) { const char * e = getenv("GGML_ATTN_PF"); pf = e ? atoi(e) : 1; }
+    static const int pf = [] { const char * e = getenv("GGML_ATTN_PF"); return e ? atoi(e) : 1; }();
     return pf;
 }
 
 // q[r] -> ws rows (f32 q*scale; int8 mode also the u8 quantization). R <= ATTNF_RMAX.
 static void attnf_q_prepare(attnf_ws * ws, const attnf_kv * kv, int R, const float * const * q, float scale) {
     const int DK = kv->dk;
-    static int ulp = -1;   // GGML_ATTN_ULP=1 (experiments only): q*scale rounded 1 ulp up on even d, a float-noise yardstick
-    if (ulp < 0) { const char * e = getenv("GGML_ATTN_ULP"); ulp = e ? atoi(e) : 0; }
+    // GGML_ATTN_ULP=1 (experiments only): q*scale rounded 1 ulp up on even d, a float-noise yardstick
+    static const int ulp = [] { const char * e = getenv("GGML_ATTN_ULP"); return e ? atoi(e) : 0; }();
     for (int r = 0; r < R; ++r) {
         float * Qr = ws->Q + (size_t) r * ATTNF_DMAX;
         for (int d = 0; d < DK; ++d) Qr[d] = q[r][d] * scale;
@@ -550,8 +548,7 @@ static void attnf_range(attnf_ws * ws, const attnf_kv * kv, int R, const int * p
 
 // ---------------------------------------------------------------- the op
 static int attnf_mode(void) {
-    static int mode = -1;
-    if (mode < 0) { const char * e = getenv("GGML_ATTN"); mode = e ? atoi(e) : 1; }
+    static const int mode = [] { const char * e = getenv("GGML_ATTN"); return e ? atoi(e) : 1; }();
     return mode;
 }
 
@@ -649,8 +646,7 @@ static bool attnf_forward(const struct ggml_compute_params * params, struct ggml
     }
 
     // rows mode: units = KV head x block of BQ positions, every chunk of a row in one thread, dynamic scheduling
-    static int bq_env = -1;
-    if (bq_env < 0) { const char * e = getenv("GGML_ATTN_BQ"); bq_env = e ? atoi(e) : 0; }
+    static const int bq_env = [] { const char * e = getenv("GGML_ATTN_BQ"); return e ? atoi(e) : 0; }();
     int BQ = bq_env > 0 ? bq_env : 16;   // positions per unit (rows = BQ*G <= ATTNF_RMAX)
     if (BQ * G > ATTNF_RMAX) BQ = ATTNF_RMAX / G;
     const int64_t nqb = (M + BQ - 1) / BQ, units = HKV * nqb;
